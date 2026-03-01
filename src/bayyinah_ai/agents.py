@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from .models import RetrievedChunk, StructuredResearchOutput
+from .models import RetrievalFilters, RetrievedChunk, StructuredResearchOutput
 
 
 class IngestionAgent(Protocol):
@@ -32,7 +32,19 @@ class IndexingAgent(Protocol):
 class RetrievalAgent(Protocol):
     """Fetch top-k evidence chunks without interpretation."""
 
-    def retrieve(self, question: str, top_k: int) -> Sequence[RetrievedChunk]:
+    def retrieve(
+        self,
+        question: str,
+        top_k: int,
+        filters: RetrievalFilters | None = None,
+    ) -> Sequence[RetrievedChunk]:
+        ...
+
+
+class QueryExpansionAgent(Protocol):
+    """Generate additional retrieval-oriented search queries."""
+
+    def expand(self, question: str, max_queries: int = 6) -> Sequence[str]:
         ...
 
 

@@ -11,3 +11,7 @@ class MetadataValidationError(BayyinahError):
 
 class CitationEnforcementError(BayyinahError):
     """Raised when generated output cannot be traced to retrieved evidence."""
+
+
+class OutputSchemaValidationError(BayyinahError):
+    """Raised when generated output violates the required structured schema."""

@@ -3,7 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from bayyinah_ai.corpus import build_source_metadata, discover_first_pdf_source
+from bayyinah_ai.corpus import (
+    build_source_metadata,
+    discover_first_pdf_source,
+    discover_pdf_sources,
+)
 
 
 def test_discover_first_pdf_source_returns_none_when_missing(tmp_path: Path) -> None:
@@ -19,6 +23,21 @@ def test_discover_first_pdf_source_returns_sorted_first_match(tmp_path: Path) ->
     discovered = discover_first_pdf_source(tmp_path)
 
     assert discovered == first
+
+
+def test_discover_pdf_sources_returns_all_sorted_matches(tmp_path: Path) -> None:
+    first = tmp_path / "a-source.pdf"
+    second = tmp_path / "z-source.pdf"
+    nested = tmp_path / "nested" / "m-source.pdf"
+    nested.parent.mkdir(parents=True)
+
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    nested.write_bytes(b"nested")
+
+    discovered = discover_pdf_sources(tmp_path)
+
+    assert discovered == [first, nested, second]
 
 
 def test_build_source_metadata_uses_sidecar_values(tmp_path: Path) -> None:

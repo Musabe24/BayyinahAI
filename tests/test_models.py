@@ -4,8 +4,8 @@ from datetime import date
 
 import pytest
 
-from bayyinah_ai.exceptions import MetadataValidationError
-from bayyinah_ai.models import SourceMetadata
+from bayyinah_ai.exceptions import MetadataValidationError, OutputSchemaValidationError
+from bayyinah_ai.models import SourceMetadata, StructuredResearchOutput
 
 
 def test_metadata_validate_accepts_complete_payload() -> None:
@@ -49,3 +49,17 @@ def test_metadata_validate_rejects_missing_required_field() -> None:
 
     with pytest.raises(MetadataValidationError):
         metadata.validate()
+
+
+def test_structured_output_validate_schema_rejects_empty_required_field() -> None:
+    output = StructuredResearchOutput(
+        clarification_of_question="Question",
+        taswir_al_masala="Framed",
+        relevant_usul=[],
+        positions_of_scholars=[],
+        analytical_comparison="Compared",
+        conditional_practical_implications="",
+    )
+
+    with pytest.raises(OutputSchemaValidationError, match="Missing required output fields"):
+        output.validate_schema()

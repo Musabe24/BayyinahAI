@@ -1,4 +1,4 @@
-"""Ollama adapters for structured, citation-backed generation."""
+﻿"""Ollama adapters for structured, citation-backed generation."""
 
 from __future__ import annotations
 
@@ -9,22 +9,97 @@ from json import JSONDecodeError
 from typing import Any
 from urllib import error, request
 
-from .agents import GenerationAgent
+from .agents import GenerationAgent, QueryExpansionAgent
+from .language import (
+    LANGUAGE_ARABIC,
+    LANGUAGE_ENGLISH,
+    LANGUAGE_GERMAN,
+    default_disclaimer,
+    detect_language,
+    language_label,
+    no_citation_no_answer,
+    output_matches_language,
+    unknown_token,
+)
 from .models import EvidenceChunk, RetrievedChunk, StructuredResearchOutput
+from .text_normalization import normalize_for_match as _normalize_for_match_text
 
-_DEFAULT_DISCLAIMER = (
-    "This is a research summary, not a binding ruling. "
-    "Consult a qualified scholar for binding rulings."
-)
-_AMBIGUITY_MARKERS = (
-    "not explicit",
-    "do not explicitly",
-    "unclear",
-    "general guidelines",
-    "nicht explizit",
-    "unklar",
-    "allgemeine",
-)
+_GERMAN_MARKERS = {
+    "der",
+    "die",
+    "das",
+    "sind",
+    "und",
+    "nicht",
+    "man",
+    "darf",
+    "soll",
+    "muss",
+    "wer",
+    "wie",
+    "ist",
+    "im",
+    "eine",
+    "einer",
+    "einen",
+    "welche",
+    "bedingungen",
+    "krankheit",
+    "fuer",
+    "gelten",
+    "bei",
+}
+_ENGLISH_MARKERS = {
+    "the",
+    "and",
+    "not",
+    "can",
+    "should",
+    "must",
+    "who",
+    "how",
+    "is",
+    "in",
+    "a",
+    "an",
+    "allowed",
+    "forbidden",
+}
+_QUERY_ANCHOR_STOPWORDS = {
+    "de": {
+        "sind",
+        "ist",
+        "war",
+        "der",
+        "die",
+        "das",
+        "den",
+        "dem",
+        "und",
+        "oder",
+        "nicht",
+        "man",
+        "eine",
+        "einer",
+        "einen",
+        "darf",
+        "soll",
+        "muss",
+    },
+    "en": {
+        "is",
+        "are",
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "not",
+        "can",
+        "should",
+        "must",
+    },
+}
 
 
 class OllamaClient:
@@ -108,6 +183,172 @@ class OllamaClient:
         return response_payload
 
 
+class OllamaQueryExpansionAgent(QueryExpansionAgent):
+    """Generate retrieval query expansions via Ollama JSON output."""
+
+    def __init__(
+        self,
+        client: OllamaClient,
+        model: str,
+        temperature: float = 0.0,
+    ) -> None:
+        self._client = client
+        self._model = model
+        self._temperature = temperature
+
+    def expand(self, question: str, max_queries: int = 6) -> Sequence[str]:
+        cleaned_question = question.strip()
+        if not cleaned_question or max_queries <= 0:
+            return []
+
+        language = _detect_question_language(cleaned_question)
+        anchor_terms = self._extract_anchor_terms(question=cleaned_question, language=language)
+        prompt = self._build_prompt(
+            question=cleaned_question,
+            language=language,
+            max_queries=max_queries,
+            anchor_terms=anchor_terms,
+        )
+        try:
+            raw_content = self._client.chat(
+                model=self._model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You generate retrieval search queries only. "
+                            "Do not answer the question and do not provide rulings. "
+                            "Return valid JSON only."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=self._temperature,
+                json_mode=True,
+            )
+        except RuntimeError:
+            return []
+
+        return self._parse_queries(
+            raw_content=raw_content,
+            question=cleaned_question,
+            max_queries=max_queries,
+            language=language,
+            anchor_terms=anchor_terms,
+        )
+
+    def _build_prompt(
+        self,
+        question: str,
+        language: str,
+        max_queries: int,
+        anchor_terms: Sequence[str],
+    ) -> str:
+        anchors_text = ", ".join(anchor_terms) if anchor_terms else question
+        return "\n".join(
+            [
+                'Return JSON with one key: "queries".',
+                '"queries" must be a JSON list of short search queries (strings).',
+                f"Generate between 3 and {max_queries} queries.",
+                "Each query should be concise and retrieval-oriented.",
+                "Include lexical variants, synonyms, domain terms, and transliterations where useful.",
+                "Queries written in the same language as the question MUST include at least one anchor term.",
+                f"Anchor terms: {anchors_text}",
+                "No explanations. No analysis. No verdict language.",
+                "Write queries in the same language as the question AND in English AND in Turkish.",
+                "Ensure at least one query is in English.",
+                "Ensure at least one query is in Turkish.",
+                f"Question: {question}",
+            ]
+        )
+
+    def _parse_queries(
+        self,
+        raw_content: str,
+        question: str,
+        max_queries: int,
+        language: str,
+        anchor_terms: Sequence[str],
+    ) -> list[str]:
+        try:
+            payload = json.loads(raw_content)
+        except JSONDecodeError:
+            return []
+
+        if not isinstance(payload, dict):
+            return []
+
+        raw_queries = payload.get("queries")
+        if not isinstance(raw_queries, list):
+            return []
+
+        normalized_question = question.lower()
+        deduped: list[str] = []
+        seen: set[str] = {normalized_question}
+        for item in raw_queries:
+            text = _as_text(item)
+            if text is None:
+                continue
+            if not self._is_valid_expansion_query(
+                query=text,
+                language=language,
+                anchor_terms=anchor_terms,
+            ):
+                continue
+            normalized = text.lower()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            deduped.append(text)
+            if len(deduped) >= max_queries:
+                break
+        return deduped
+
+    def _is_valid_expansion_query(
+        self,
+        query: str,
+        language: str,
+        anchor_terms: Sequence[str],
+    ) -> bool:
+        del language
+        del anchor_terms
+        normalized_query = _normalize_for_match(query)
+        tokens = re.findall(r"[a-z0-9]+", normalized_query)
+        if len(tokens) < 2 or len(tokens) > 10:
+            return False
+        return True
+
+    def _extract_anchor_terms(self, question: str, language: str) -> list[str]:
+        normalized_question = _normalize_for_match(question)
+        tokens = re.findall(r"[a-z0-9]+", normalized_question)
+        stopwords = _QUERY_ANCHOR_STOPWORDS.get(language, set())
+        anchors: list[str] = []
+        seen: set[str] = set()
+        for token in tokens:
+            if len(token) < 4:
+                continue
+            if token in stopwords:
+                continue
+            if token in seen:
+                continue
+            seen.add(token)
+            anchors.append(token)
+        return anchors
+
+    def _contains_anchor(self, tokens: Sequence[str], anchor_terms: Sequence[str]) -> bool:
+        if not anchor_terms:
+            return True
+        prefixes = {anchor[:4] for anchor in anchor_terms if len(anchor) >= 4}
+        for token in tokens:
+            if len(token) < 4:
+                continue
+            if token in anchor_terms:
+                return True
+            if token[:4] in prefixes:
+                return True
+        return False
+
+
 class OllamaGenerationAgent(GenerationAgent):
     """Generation agent that delegates analysis drafting to Ollama."""
 
@@ -126,12 +367,80 @@ class OllamaGenerationAgent(GenerationAgent):
         question: str,
         evidences: Sequence[RetrievedChunk],
     ) -> StructuredResearchOutput:
+        target_language = _detect_question_language(question)
         extracted_evidences = [item.evidence for item in evidences]
         if not extracted_evidences:
-            return self._fallback_output(question=question, extracted_evidences=[])
+            return self._fallback_output(
+                question=question,
+                extracted_evidences=[],
+                language=target_language,
+            )
 
-        prompt = self._build_user_prompt(question=question, evidences=evidences)
-        raw_content = self._client.chat(
+        prompt = self._build_user_prompt(
+            question=question,
+            evidences=evidences,
+            language=target_language,
+        )
+        raw_content = self._chat_for_structured_output(prompt=prompt, language=target_language)
+
+        parsed = self._parse_json_output(raw_content, language=target_language)
+        if parsed is None:
+            return self._fallback_output(
+                question=question,
+                extracted_evidences=extracted_evidences,
+                language=target_language,
+            )
+
+        if not _output_matches_language(parsed=parsed, language=target_language):
+            retry_content = self._chat_for_structured_output(
+                prompt=prompt,
+                language=target_language,
+                strict=True,
+            )
+            retry_parsed = self._parse_json_output(retry_content, language=target_language)
+            if retry_parsed is not None and _output_matches_language(
+                parsed=retry_parsed,
+                language=target_language,
+            ):
+                parsed = retry_parsed
+            else:
+                return self._fallback_output(
+                    question=question,
+                    extracted_evidences=extracted_evidences,
+                    language=target_language,
+                )
+
+        evidence_trace = _parse_evidence_trace(
+            value=parsed.get("evidence_trace"),
+            extracted_evidences=extracted_evidences,
+        )
+
+        return StructuredResearchOutput(
+            clarification_of_question=parsed["clarification_of_question"],
+            taswir_al_masala=parsed["taswir_al_masala"],
+            relevant_usul=parsed["relevant_usul"],
+            extracted_evidences=extracted_evidences,
+            positions_of_scholars=parsed["positions_of_scholars"],
+            analytical_comparison=parsed["analytical_comparison"],
+            conditional_practical_implications=parsed["conditional_practical_implications"],
+            evidence_trace=evidence_trace,
+            research_disclaimer=(
+                parsed["research_disclaimer"] or _default_disclaimer_for_language(target_language)
+            ),
+        )
+
+    def _chat_for_structured_output(
+        self,
+        prompt: str,
+        language: str,
+        strict: bool = False,
+    ) -> str:
+        strict_suffix = (
+            f" Output text must be in {_language_label(language)} only."
+            if strict
+            else ""
+        )
+        return self._client.chat(
             model=self._model,
             messages=[
                 {
@@ -142,6 +451,7 @@ class OllamaGenerationAgent(GenerationAgent):
                         "and do not claim ambiguity. "
                         "Do not issue fatwas or binding rulings. "
                         "Return valid JSON with the requested keys."
+                        + strict_suffix
                     ),
                 },
                 {"role": "user", "content": prompt},
@@ -150,28 +460,13 @@ class OllamaGenerationAgent(GenerationAgent):
             json_mode=True,
         )
 
-        parsed = self._parse_json_output(raw_content)
-        if parsed is None:
-            return self._fallback_output(question=question, extracted_evidences=extracted_evidences)
-
-        grounded = _ground_explicit_evidence_answers(
-            question=question,
-            parsed=parsed,
-            extracted_evidences=extracted_evidences,
-        )
-
-        return StructuredResearchOutput(
-            clarification_of_question=grounded["clarification_of_question"],
-            taswir_al_masala=grounded["taswir_al_masala"],
-            relevant_usul=grounded["relevant_usul"],
-            extracted_evidences=extracted_evidences,
-            positions_of_scholars=grounded["positions_of_scholars"],
-            analytical_comparison=grounded["analytical_comparison"],
-            conditional_practical_implications=grounded["conditional_practical_implications"],
-            research_disclaimer=(grounded["research_disclaimer"] or _DEFAULT_DISCLAIMER),
-        )
-
-    def _build_user_prompt(self, question: str, evidences: Sequence[RetrievedChunk]) -> str:
+    def _build_user_prompt(
+        self,
+        question: str,
+        evidences: Sequence[RetrievedChunk],
+        language: str,
+    ) -> str:
+        unknown_text = _unknown_for_language(language)
         lines = [
             "Return JSON with these exact keys:",
             "clarification_of_question",
@@ -180,16 +475,31 @@ class OllamaGenerationAgent(GenerationAgent):
             "positions_of_scholars",
             "analytical_comparison",
             "conditional_practical_implications",
+            "evidence_trace",
             "research_disclaimer",
             "",
             "Constraints:",
             "- Use only the listed evidences.",
             "- If a quote explicitly answers the question, state that answer directly.",
             "- Do not say 'not explicit' or 'unclear' when the text is explicit.",
-            "- If details are missing, write 'Unknown'.",
+            (
+                "- If direct wording is missing, provide a cautious evidence-based inference "
+                "and label it clearly as inference."
+            ),
+            f"- Use '{unknown_text}' only when no grounded inference is possible.",
             "- Mention uncertainty explicitly where needed.",
-            "- Keep the response language aligned with the question language.",
+            (
+                "- Do NOT claim scholarly consensus (ijma), madhhab positions, or 'the scholars agree' "
+                f"unless the evidence quote explicitly states it. Otherwise write '{unknown_text}'."
+            ),
+            (
+                "- If the question asks for a list (e.g., 'welche/which'), extract the explicit "
+                "items/categories mentioned in the evidences and state clearly that the list is "
+                "limited to the indexed passages."
+            ),
+            f"- Write every output field in {_language_label(language)}.",
             "- Include disclaimer to consult a qualified scholar for binding rulings.",
+            "- evidence_trace must map each section name to a list of used chunk_id values.",
             "",
             f"Question: {question}",
             "",
@@ -204,7 +514,7 @@ class OllamaGenerationAgent(GenerationAgent):
 
         return "\n".join(lines)
 
-    def _parse_json_output(self, raw_content: str) -> dict[str, Any] | None:
+    def _parse_json_output(self, raw_content: str, language: str) -> dict[str, Any] | None:
         try:
             payload = json.loads(raw_content)
         except JSONDecodeError:
@@ -215,14 +525,18 @@ class OllamaGenerationAgent(GenerationAgent):
 
         return {
             "clarification_of_question": _as_text(payload.get("clarification_of_question"))
-            or "Unknown",
-            "taswir_al_masala": _as_text(payload.get("taswir_al_masala")) or "Unknown",
+            or _unknown_for_language(language),
+            "taswir_al_masala": _as_text(payload.get("taswir_al_masala"))
+            or _unknown_for_language(language),
             "relevant_usul": _as_text_list(payload.get("relevant_usul")),
             "positions_of_scholars": _as_text_list(payload.get("positions_of_scholars")),
-            "analytical_comparison": _as_text(payload.get("analytical_comparison")) or "Unknown",
+            "analytical_comparison": _as_text(payload.get("analytical_comparison"))
+            or _unknown_for_language(language),
             "conditional_practical_implications": _normalize_conditional_implications(
-                payload.get("conditional_practical_implications")
+                payload.get("conditional_practical_implications"),
+                language=language,
             ),
+            "evidence_trace": payload.get("evidence_trace"),
             "research_disclaimer": _as_text(payload.get("research_disclaimer")),
         }
 
@@ -230,16 +544,20 @@ class OllamaGenerationAgent(GenerationAgent):
         self,
         question: str,
         extracted_evidences: list[EvidenceChunk],
+        language: str,
     ) -> StructuredResearchOutput:
+        unknown_text = _unknown_for_language(language)
+        no_answer_text = no_citation_no_answer(language)
         return StructuredResearchOutput(
             clarification_of_question=question,
-            taswir_al_masala="Unknown",
-            relevant_usul=["No citation -> no answer"],
+            taswir_al_masala=unknown_text,
+            relevant_usul=[no_answer_text],
             extracted_evidences=extracted_evidences,
-            positions_of_scholars=["Unknown"],
-            analytical_comparison="Unknown",
-            conditional_practical_implications="Unknown",
-            research_disclaimer=_DEFAULT_DISCLAIMER,
+            positions_of_scholars=[unknown_text],
+            analytical_comparison=unknown_text,
+            conditional_practical_implications=unknown_text,
+            evidence_trace=_default_evidence_trace(extracted_evidences),
+            research_disclaimer=_default_disclaimer_for_language(language),
         )
 
 
@@ -266,22 +584,22 @@ def _as_text_list(value: Any) -> list[str]:
     return normalized
 
 
-def _normalize_conditional_implications(value: Any) -> str:
+def _normalize_conditional_implications(value: Any, language: str) -> str:
     scalar_text = _as_text(value)
     if scalar_text is not None and not isinstance(value, (dict, list)):
         return scalar_text
 
     if isinstance(value, dict):
-        formatted = _format_condition_implication(value)
-        return formatted or "Unknown"
+        formatted = _format_condition_implication(value, language=language)
+        return formatted or _unknown_for_language(language)
 
     if not isinstance(value, list):
-        return "Unknown"
+        return _unknown_for_language(language)
 
     lines: list[str] = []
     for item in value:
         if isinstance(item, dict):
-            formatted = _format_condition_implication(item)
+            formatted = _format_condition_implication(item, language=language)
             if formatted:
                 lines.append(formatted)
             continue
@@ -291,101 +609,121 @@ def _normalize_conditional_implications(value: Any) -> str:
             lines.append(text)
 
     if not lines:
-        return "Unknown"
+        return _unknown_for_language(language)
     return "\n".join(lines)
 
 
-def _format_condition_implication(item: Mapping[str, Any]) -> str | None:
+def _format_condition_implication(item: Mapping[str, Any], language: str) -> str | None:
     condition = _as_text(item.get("condition"))
     implication = _as_text(item.get("implication"))
 
+    if language == LANGUAGE_GERMAN:
+        condition_label = "Bedingung"
+        implication_label = "Folge"
+    elif language == LANGUAGE_ARABIC:
+        condition_label = "شرط"
+        implication_label = "نتيجة"
+    else:
+        condition_label = "Condition"
+        implication_label = "Implication"
+
     if condition and implication:
-        return f"Condition: {condition} | Implication: {implication}"
+        return f"{condition_label}: {condition} | {implication_label}: {implication}"
     if condition:
-        return f"Condition: {condition}"
+        return f"{condition_label}: {condition}"
     if implication:
-        return f"Implication: {implication}"
+        return f"{implication_label}: {implication}"
     return None
 
 
-def _ground_explicit_evidence_answers(
-    question: str,
-    parsed: dict[str, Any],
+def _parse_evidence_trace(
+    value: Any,
     extracted_evidences: Sequence[EvidenceChunk],
-) -> dict[str, Any]:
-    direct_timing_answer = _detect_direct_timing_answer(question, extracted_evidences)
-    if direct_timing_answer is None:
+) -> dict[str, list[str]]:
+    if not isinstance(value, dict):
+        return _default_evidence_trace(extracted_evidences)
+
+    retrieved_ids = {item.chunk_id for item in extracted_evidences}
+    parsed: dict[str, list[str]] = {}
+    for raw_section, raw_ids in value.items():
+        section = _as_text(raw_section)
+        if section is None:
+            continue
+        if not isinstance(raw_ids, list):
+            continue
+        normalized_ids = [
+            chunk_id
+            for chunk_id in (_as_text(item) for item in raw_ids)
+            if chunk_id is not None and chunk_id in retrieved_ids
+        ]
+        if normalized_ids:
+            parsed[section] = normalized_ids
+
+    if parsed:
         return parsed
-
-    grounded = dict(parsed)
-    taswir = _as_text(grounded.get("taswir_al_masala")) or "Unknown"
-    analytical = _as_text(grounded.get("analytical_comparison")) or "Unknown"
-
-    if _looks_ambiguous(taswir) or taswir == "Unknown":
-        grounded["taswir_al_masala"] = direct_timing_answer
-    elif "ramadan" not in _normalize_for_match(taswir):
-        grounded["taswir_al_masala"] = f"{direct_timing_answer}\n\n{taswir}"
-
-    if _looks_ambiguous(analytical) or analytical == "Unknown":
-        grounded["analytical_comparison"] = direct_timing_answer
-
-    return grounded
+    return _default_evidence_trace(extracted_evidences)
 
 
-def _detect_direct_timing_answer(
-    question: str,
-    extracted_evidences: Sequence[EvidenceChunk],
-) -> str | None:
-    normalized_question = _normalize_for_match(question)
-    if not _is_when_question(normalized_question):
-        return None
+def _default_evidence_trace(extracted_evidences: Sequence[EvidenceChunk]) -> dict[str, list[str]]:
+    chunk_ids = [item.chunk_id for item in extracted_evidences]
+    return {
+        "taswir_al_masala": chunk_ids,
+        "relevant_usul": chunk_ids,
+        "positions_of_scholars": chunk_ids,
+        "analytical_comparison": chunk_ids,
+        "conditional_practical_implications": chunk_ids,
+    }
 
-    combined_evidence = " ".join(
-        _normalize_for_match(item.quoted_text) for item in extracted_evidences
+
+def _detect_question_language(question: str) -> str:
+    return detect_language(question)
+
+
+def _language_label(language: str) -> str:
+    return language_label(language)
+
+
+def _unknown_for_language(language: str) -> str:
+    return unknown_token(language)
+
+
+def _is_unknown_text(text: str) -> bool:
+    return _normalize_for_match(text) in {"unknown", "unbekannt"} or bool(
+        re.search(r"[\u0600-\u06FF]", text)
+    ) and text.strip() == unknown_token(LANGUAGE_ARABIC)
+
+
+def _default_disclaimer_for_language(language: str) -> str:
+    return default_disclaimer(language)
+
+
+def _output_matches_language(parsed: Mapping[str, Any], language: str) -> bool:
+    texts: list[str] = []
+    scalar_fields = (
+        "clarification_of_question",
+        "taswir_al_masala",
+        "analytical_comparison",
+        "conditional_practical_implications",
+        "research_disclaimer",
     )
-    if not combined_evidence:
-        return None
+    list_fields = ("relevant_usul", "positions_of_scholars")
 
-    has_ramadan = "ramadan" in combined_evidence
-    has_month_marker = "monat" in combined_evidence or "month" in combined_evidence
-    has_fasting_directive = bool(
-        re.search(
-            r"\b(faste|fastet|fasten|faste er|fast in|let him fast|fasting)\b",
-            combined_evidence,
-        )
-    )
-    if not (has_ramadan and has_month_marker and has_fasting_directive):
-        return None
+    for field in scalar_fields:
+        value = _as_text(parsed.get(field))
+        if value:
+            texts.append(value)
 
-    if _is_german_text(normalized_question):
-        return (
-            "Die Evidenz nennt den Zeitpunkt explizit: Gefastet wird im Monat Ramadan; "
-            "wer den Monat erlebt, fastet in ihm."
-        )
-    return (
-        "The evidence states the timing explicitly: fasting is in the month of Ramadan; "
-        "whoever witnesses the month fasts in it."
-    )
+    for field in list_fields:
+        values = parsed.get(field)
+        if isinstance(values, list):
+            texts.extend(item for item in (_as_text(v) for v in values) if item)
 
-
-def _is_when_question(normalized_text: str) -> bool:
-    return bool(re.search(r"\b(wann|when)\b", normalized_text))
-
-
-def _is_german_text(normalized_text: str) -> bool:
-    return bool(
-        re.search(
-            r"\b(wann|muss|soll|wer|im|monat|fasten|quran|koran)\b",
-            normalized_text,
-        )
-    )
-
-
-def _looks_ambiguous(text: str) -> bool:
-    normalized = _normalize_for_match(text)
-    return any(marker in normalized for marker in _AMBIGUITY_MARKERS)
+    combined_raw = " ".join(texts)
+    if not combined_raw.strip():
+        return True
+    return output_matches_language(combined_raw, language)
 
 
 def _normalize_for_match(text: str) -> str:
-    lowered = text.lower().replace("ß", "ss")
-    return " ".join(lowered.split())
+    return _normalize_for_match_text(text)
+

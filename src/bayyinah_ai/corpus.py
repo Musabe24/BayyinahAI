@@ -15,17 +15,25 @@ from .models import EvidenceChunk, RetrievedChunk, SourceMetadata
 
 _DEFAULT_PAGE_RANGE = "Unknown"
 _DEFAULT_TOPIC = "unspecified"
+_HEADING_PATTERN = re.compile(
+    r"^(?:kitab|bab|mas['`]?ala|chapter|section|book)\b[:\s-]*(.+)?$",
+    re.IGNORECASE,
+)
 
 
 def discover_first_pdf_source(source_dir: Path) -> Path | None:
     """Return the first PDF source found in a directory tree."""
-    if not source_dir.exists():
-        return None
-
-    candidates = sorted(path for path in source_dir.rglob("*.pdf") if path.is_file())
+    candidates = discover_pdf_sources(source_dir)
     if not candidates:
         return None
     return candidates[0]
+
+
+def discover_pdf_sources(source_dir: Path) -> list[Path]:
+    """Return all PDF sources found in a directory tree, sorted by path."""
+    if not source_dir.exists():
+        return []
+    return sorted(path for path in source_dir.rglob("*.pdf") if path.is_file())
 
 
 def load_pdf_retrieved_chunks(
@@ -46,34 +54,39 @@ def load_pdf_retrieved_chunks(
     retrieved_chunks: list[RetrievedChunk] = []
 
     for page_index, raw_text in enumerate(pages, start=1):
-        normalized_text = " ".join(raw_text.split())
-        if not normalized_text:
+        normalized_lines = _normalize_lines(raw_text)
+        if not normalized_lines:
             continue
 
-        words = normalized_text.split()
-        start = 0
-        chunk_index = 1
+        sections = _split_sections(normalized_lines)
+        for section_index, section in enumerate(sections, start=1):
+            words = section["text"].split()
+            start = 0
+            chunk_index = 1
+            section_slug = _slugify(section["heading"] or f"section-{section_index}")
 
-        while start < len(words):
-            end = min(len(words), start + max_words_per_chunk)
-            chunk_words = words[start:end]
-            chunk_text = " ".join(chunk_words)
+            while start < len(words):
+                end = min(len(words), start + max_words_per_chunk)
+                chunk_words = words[start:end]
+                chunk_text = " ".join(chunk_words)
 
-            chunk_id = f"{metadata.id}-p{page_index}-c{chunk_index:03d}"
-            per_chunk_metadata = replace(metadata, page_range=str(page_index))
+                chunk_id = (
+                    f"{metadata.id}-p{page_index}-s{section_slug}-c{chunk_index:03d}"
+                )
+                per_chunk_metadata = replace(metadata, page_range=str(page_index))
 
-            evidence = EvidenceChunk(
-                chunk_id=chunk_id,
-                source_metadata=per_chunk_metadata,
-                quoted_text=chunk_text,
-            )
-            retrieved_chunks.append(RetrievedChunk(evidence=evidence, score=1.0))
+                evidence = EvidenceChunk(
+                    chunk_id=chunk_id,
+                    source_metadata=per_chunk_metadata,
+                    quoted_text=chunk_text,
+                )
+                retrieved_chunks.append(RetrievedChunk(evidence=evidence, score=1.0))
 
-            if end >= len(words):
-                break
+                if end >= len(words):
+                    break
 
-            start = end - overlap_words
-            chunk_index += 1
+                start = end - overlap_words
+                chunk_index += 1
 
     return retrieved_chunks
 
@@ -207,3 +220,35 @@ def _slugify(raw: str) -> str:
 
 def _title_from_stem(stem: str) -> str:
     return stem.replace("-", " ").replace("_", " ").strip().title() or "Unknown"
+
+
+def _normalize_lines(raw_text: str) -> list[str]:
+    lines = [" ".join(line.split()) for line in raw_text.splitlines()]
+    return [line for line in lines if line]
+
+
+def _split_sections(lines: list[str]) -> list[dict[str, str]]:
+    sections: list[dict[str, str]] = []
+    current_heading = ""
+    current_lines: list[str] = []
+
+    for line in lines:
+        heading_match = _HEADING_PATTERN.match(line)
+        if heading_match:
+            if current_lines:
+                sections.append(
+                    {"heading": current_heading, "text": " ".join(current_lines).strip()}
+                )
+                current_lines = []
+            heading_text = heading_match.group(1) or line
+            current_heading = heading_text.strip()
+            continue
+
+        current_lines.append(line)
+
+    if current_lines:
+        sections.append({"heading": current_heading, "text": " ".join(current_lines).strip()})
+
+    if not sections:
+        return [{"heading": "", "text": " ".join(lines).strip()}]
+    return sections

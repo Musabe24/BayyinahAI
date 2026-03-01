@@ -1,0 +1,14 @@
+[
+  {
+    "query": "Wann muss man fasten?",
+    "relevant_chunk_ids": [
+      "quran-german-p2-ssection-1-c001"
+    ]
+  },
+  {
+    "query": "Welche Bedingungen gelten fuer Fastende bei Krankheit?",
+    "relevant_chunk_ids": [
+      "quran-german-p2-ssection-2-c001"
+    ]
+  }
+]
