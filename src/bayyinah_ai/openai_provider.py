@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from json import JSONDecodeError
 from typing import Any
@@ -21,6 +22,7 @@ from .ollama import (
     _parse_evidence_trace,
     _unknown_for_language,
 )
+from .text_normalization import normalize_for_match
 
 _DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 _EVIDENCE_TRACE_KEYS = (
@@ -30,6 +32,9 @@ _EVIDENCE_TRACE_KEYS = (
     "analytical_comparison",
     "conditional_practical_implications",
 )
+_QUERY_EXPANSION_CACHE_LIMIT = 256
+_PROMPT_QUOTE_MAX_CHARS = 700
+_SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?؟؛])\s+|\n+")
 
 
 def resolve_openai_api_key(explicit_api_key: str | None) -> str | None:
@@ -128,21 +133,23 @@ class OpenAIQueryExpansionAgent(QueryExpansionAgent):
         self._client = client
         self._model = model
         self._temperature = temperature
+        self._cache: dict[tuple[str, int], tuple[str, ...]] = {}
 
     def expand(self, question: str, max_queries: int = 6) -> Sequence[str]:
         cleaned_question = question.strip()
         if not cleaned_question or max_queries <= 0:
             return []
 
+        cache_key = (_query_expansion_cache_key(cleaned_question), max_queries)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
+
         prompt = "\n".join(
             [
-                "Return JSON with one key: \"queries\".",
-                (
-                    f"\"queries\" must be a JSON list of between 3 and {max_queries} short search "
-                    "queries."
-                ),
-                "Each query should be concise and retrieval-oriented.",
-                "Do not answer the question and do not provide rulings.",
+                'Return JSON with one key: "queries".',
+                f'Write between 3 and {max_queries} short retrieval queries in "queries".',
+                "Do not answer, analyze, or provide rulings.",
                 "Write queries in the same language as the question AND in English AND in Turkish.",
                 "Ensure at least one query is in English.",
                 "Ensure at least one query is in Turkish.",
@@ -194,7 +201,14 @@ class OpenAIQueryExpansionAgent(QueryExpansionAgent):
             deduped.append(text)
             if len(deduped) >= max_queries:
                 break
+        self._store_cache_value(cache_key, deduped)
         return deduped
+
+    def _store_cache_value(self, cache_key: tuple[str, int], queries: Sequence[str]) -> None:
+        if cache_key not in self._cache and len(self._cache) >= _QUERY_EXPANSION_CACHE_LIMIT:
+            oldest_key = next(iter(self._cache))
+            self._cache.pop(oldest_key, None)
+        self._cache[cache_key] = tuple(queries)
 
 
 class OpenAIGenerationAgent(GenerationAgent):
@@ -234,12 +248,10 @@ class OpenAIGenerationAgent(GenerationAgent):
             raw_content = self._client.chat_json_schema(
                 model=self._model,
                 system_prompt=(
-                    "You are the BayyinahAI generation agent. Use ONLY provided evidence. "
-                    "If evidence explicitly answers the question, state that answer directly. "
-                    "If direct wording is missing, you may provide a cautious evidence-based inference "
-                    "and must label it clearly as inference. "
-                    "Do not issue fatwas or binding rulings. "
-                    "Return valid JSON with the requested keys."
+                    "You are the BayyinahAI generation agent. "
+                    "Use only provided evidence, answer directly when explicit, label inference "
+                    "when needed, and do not issue binding rulings. "
+                    "Return valid JSON only."
                 ),
                 user_prompt=prompt,
                 schema_name="bayyinah_structured_output",
@@ -295,7 +307,9 @@ class OpenAIGenerationAgent(GenerationAgent):
         evidences: Sequence[RetrievedChunk],
         language: str,
     ) -> str:
-        language_label = "German" if language == "de" else ("Arabic" if language == "ar" else "English")
+        language_label = (
+            "German" if language == "de" else ("Arabic" if language == "ar" else "English")
+        )
         unknown_text = _unknown_for_language(language)
         lines = [
             "Return JSON with these exact keys:",
@@ -308,24 +322,20 @@ class OpenAIGenerationAgent(GenerationAgent):
             "evidence_trace",
             "research_disclaimer",
             "",
-            "Constraints:",
+            "Rules:",
             "- Use only the listed evidences.",
-            "- If a quote explicitly answers the question, state that answer directly.",
-            (
-                "- If direct wording is missing, provide a cautious evidence-based inference "
-                "and label it clearly as inference (and state what is and is not explicit)."
-            ),
+            "- State the answer directly when a quote is explicit.",
+            "- If you infer, label it clearly as inference and mention uncertainty.",
             f"- Use '{unknown_text}' only when no grounded inference is possible.",
-            "- Mention uncertainty explicitly where needed.",
             (
-                "- Do NOT claim scholarly consensus (ijma), madhhab positions, or "
-                "'the scholars agree' unless an evidence quote explicitly states it. "
+                "- Do not claim consensus, madhhab positions, or scholar agreement unless a quote "
+                "states it. "
                 f"Otherwise write '{unknown_text}'."
             ),
             f"- Write every output field in {language_label}.",
-            "- Include disclaimer to consult a qualified scholar for binding rulings.",
+            "- Include a disclaimer to consult a qualified scholar for binding rulings.",
             (
-                "- evidence_trace must be an object with these exact keys: "
+                "- evidence_trace must be an object with these keys: "
                 f"{', '.join(_EVIDENCE_TRACE_KEYS)}. Each value is a list of used chunk_id strings."
             ),
             "",
@@ -336,9 +346,13 @@ class OpenAIGenerationAgent(GenerationAgent):
 
         for item in evidences:
             citation = item.evidence.citation().to_brief()
+            prompt_quote = _compress_quote_for_prompt(
+                quoted_text=item.evidence.quoted_text,
+                question=question,
+            )
             lines.append(f"- chunk_id: {item.evidence.chunk_id}")
             lines.append(f"  citation: {citation}")
-            lines.append(f"  quote: {item.evidence.quoted_text}")
+            lines.append(f"  quote_excerpt: {prompt_quote}")
 
         return "\n".join(lines)
 
@@ -456,3 +470,77 @@ def _as_text_list(value: Any) -> list[str]:
         if text:
             normalized.append(text)
     return normalized
+
+
+def _compress_quote_for_prompt(
+    *,
+    quoted_text: str,
+    question: str,
+    max_chars: int = _PROMPT_QUOTE_MAX_CHARS,
+) -> str:
+    cleaned_quote = " ".join(str(quoted_text).split())
+    if len(cleaned_quote) <= max_chars:
+        return cleaned_quote
+
+    segments = [segment.strip() for segment in _SENTENCE_SPLIT_PATTERN.split(cleaned_quote) if segment]
+    if not segments:
+        return _truncate_for_prompt(cleaned_quote, max_chars=max_chars)
+
+    question_terms = _prompt_keyword_set(question)
+    best_index = _best_matching_segment_index(segments=segments, question_terms=question_terms)
+    if best_index is None:
+        return _truncate_for_prompt(cleaned_quote, max_chars=max_chars)
+
+    excerpt_parts = [segments[best_index]]
+    current_length = len(segments[best_index])
+    next_index = best_index + 1
+    while next_index < len(segments):
+        candidate = segments[next_index]
+        projected_length = current_length + 1 + len(candidate)
+        if projected_length > max_chars:
+            break
+        excerpt_parts.append(candidate)
+        current_length = projected_length
+        next_index += 1
+
+    return _truncate_for_prompt(" ".join(excerpt_parts), max_chars=max_chars)
+
+
+def _best_matching_segment_index(
+    *,
+    segments: Sequence[str],
+    question_terms: set[str],
+) -> int | None:
+    if not question_terms:
+        return None
+
+    best_index: int | None = None
+    best_score = 0
+    for index, segment in enumerate(segments):
+        segment_terms = set(normalize_for_match(segment).split())
+        overlap = len(segment_terms & question_terms)
+        if overlap > best_score:
+            best_index = index
+            best_score = overlap
+
+    return best_index
+
+
+def _prompt_keyword_set(question: str) -> set[str]:
+    normalized_question = normalize_for_match(question)
+    return {
+        token
+        for token in normalized_question.split()
+        if len(token) >= 4
+    }
+
+
+def _truncate_for_prompt(text: str, *, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 4].rstrip() + " ..."
+
+
+def _query_expansion_cache_key(question: str) -> str:
+    normalized_question = normalize_for_match(question)
+    return normalized_question or question.casefold().strip()

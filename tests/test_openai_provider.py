@@ -6,7 +6,12 @@ from types import ModuleType
 
 import pytest
 
-from bayyinah_ai.openai_provider import OpenAIClient, resolve_openai_api_key
+from bayyinah_ai.openai_provider import (
+    OpenAIClient,
+    OpenAIQueryExpansionAgent,
+    _compress_quote_for_prompt,
+    resolve_openai_api_key,
+)
 
 
 def test_resolve_openai_api_key_prefers_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -84,3 +89,50 @@ def test_openai_structured_schema_uses_fixed_evidence_trace_keys() -> None:
     evidence_trace = schema["properties"]["evidence_trace"]
     assert evidence_trace["additionalProperties"] is False
     assert set(evidence_trace["required"]) == set(openai_provider._EVIDENCE_TRACE_KEYS)
+
+
+def test_openai_query_expansion_agent_caches_repeated_questions() -> None:
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        def chat_json_schema(  # noqa: PLR0913 - matches provider signature
+            self,
+            *,
+            model: str,
+            system_prompt: str,
+            user_prompt: str,
+            schema_name: str,
+            schema: dict,
+            temperature: float | None = None,
+        ) -> str:
+            del model, system_prompt, user_prompt, schema_name, schema, temperature
+            self.call_count += 1
+            return '{"queries":["english query","turkce arama","deutsche suche"]}'
+
+    client = _FakeClient()
+    agent = OpenAIQueryExpansionAgent(client=client, model="fake-model")
+
+    first = agent.expand("Sind Zinsen erlaubt?", max_queries=3)
+    second = agent.expand("Sind Zinsen erlaubt?", max_queries=3)
+
+    assert list(first) == ["english query", "turkce arama", "deutsche suche"]
+    assert list(second) == ["english query", "turkce arama", "deutsche suche"]
+    assert client.call_count == 1
+
+
+def test_compress_quote_for_prompt_prefers_matching_sentence() -> None:
+    quoted_text = (
+        "Einleitung ohne Bezug. "
+        "Das Fasten ist im Monat Ramadan vorgeschrieben und wird bei Sichtung des Monats begonnen. "
+        "Weiterer Kontext."
+    )
+
+    compressed = _compress_quote_for_prompt(
+        quoted_text=quoted_text,
+        question="Wann beginnt das Fasten im Ramadan?",
+        max_chars=90,
+    )
+
+    assert "Ramadan" in compressed
+    assert "Fasten" in compressed

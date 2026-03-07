@@ -30,6 +30,7 @@ _RRF_K = 20
 _ORIGINAL_QUERY_WEIGHT = 1.0
 _EXPANSION_QUERY_WEIGHT = 0.7
 _DEFAULT_TOP_K = 10
+_DEFAULT_GENERATION_EVIDENCE_LIMIT = 6
 
 
 class BayyinahPipeline:
@@ -44,6 +45,7 @@ class BayyinahPipeline:
         expansion_max_queries: int = 6,
         confidence_threshold: float = 0.35,
         min_evidence_count: int = 4,
+        generation_evidence_limit: int = _DEFAULT_GENERATION_EVIDENCE_LIMIT,
     ) -> None:
         self._retrieval_agent = retrieval_agent
         self._generation_agent = generation_agent
@@ -52,6 +54,7 @@ class BayyinahPipeline:
         self._expansion_max_queries = max(expansion_max_queries, 0)
         self._confidence_threshold = confidence_threshold
         self._min_evidence_count = max(min_evidence_count, 1)
+        self._generation_evidence_limit = max(generation_evidence_limit, 1)
 
     def answer(
         self,
@@ -70,8 +73,9 @@ class BayyinahPipeline:
         if not relevant_evidence:
             return no_evidence_message(language)
 
-        output = self._generation_agent.generate(question=question, evidences=relevant_evidence)
-        output = self._inject_default_evidence_trace(output=output, retrieved=relevant_evidence)
+        generation_evidence = self._limit_generation_evidence(relevant_evidence)
+        output = self._generation_agent.generate(question=question, evidences=generation_evidence)
+        output = self._inject_default_evidence_trace(output=output, retrieved=generation_evidence)
         output = self._enforce_minimum_schema(output=output, question=question, language=language)
         try:
             output.validate_schema()
@@ -82,8 +86,8 @@ class BayyinahPipeline:
             return insufficient_evidence_message(language)
 
         try:
-            self._enforce_traceability(output=output, retrieved=relevant_evidence)
-            self._enforce_grounded_chunk_references(output=output, retrieved=relevant_evidence)
+            self._enforce_traceability(output=output, retrieved=generation_evidence)
+            self._enforce_grounded_chunk_references(output=output, retrieved=generation_evidence)
         except CitationEnforcementError:
             return insufficient_evidence_message(language)
 
@@ -97,9 +101,28 @@ class BayyinahPipeline:
         top_k: int,
         filters: RetrievalFilters | None,
     ) -> list[RetrievedChunk]:
-        search_plan = self._build_search_plan(question=question)
-        weighted_rankings: list[tuple[Sequence[RetrievedChunk], float]] = []
-        for search_query, query_weight in search_plan:
+        cleaned_question = question.strip()
+        if not cleaned_question:
+            return []
+
+        original_ranking = list(
+            self._retrieval_agent.retrieve(
+                question=cleaned_question,
+                top_k=top_k,
+                filters=filters,
+            )
+        )
+        if not self._should_expand_query(original_ranking):
+            return original_ranking
+
+        search_plan = self._build_search_plan(cleaned_question)
+        if len(search_plan) <= 1:
+            return original_ranking
+
+        weighted_rankings: list[tuple[Sequence[RetrievedChunk], float]] = [
+            (original_ranking, _ORIGINAL_QUERY_WEIGHT)
+        ]
+        for search_query, query_weight in search_plan[1:]:
             ranking = self._retrieval_agent.retrieve(
                 question=search_query,
                 top_k=top_k,
@@ -107,12 +130,9 @@ class BayyinahPipeline:
             )
             weighted_rankings.append((ranking, query_weight))
 
-        if len(weighted_rankings) <= 1:
-            return list(weighted_rankings[0][0]) if weighted_rankings else []
         return self._fuse_rankings(weighted_rankings=weighted_rankings, top_k=top_k)
 
-    def _build_search_plan(self, question: str) -> list[tuple[str, float]]:
-        cleaned_question = question.strip()
+    def _build_search_plan(self, cleaned_question: str) -> list[tuple[str, float]]:
         if not cleaned_question:
             return []
 
@@ -139,6 +159,12 @@ class BayyinahPipeline:
             seen.add(normalized)
             search_plan.append((candidate, _EXPANSION_QUERY_WEIGHT))
         return search_plan
+
+    def _should_expand_query(self, ranking: Sequence[RetrievedChunk]) -> bool:
+        if not ranking:
+            return True
+
+        return not any(chunk.score >= self._confidence_threshold for chunk in ranking)
 
     def _fuse_rankings(
         self,
@@ -207,6 +233,12 @@ class BayyinahPipeline:
             seen_ids.add(chunk.evidence.chunk_id)
 
         return selected
+
+    def _limit_generation_evidence(
+        self,
+        retrieved: Sequence[RetrievedChunk],
+    ) -> list[RetrievedChunk]:
+        return list(retrieved[: self._generation_evidence_limit])
 
     def _enforce_traceability(
         self,

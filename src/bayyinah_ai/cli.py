@@ -22,6 +22,7 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "gemma3:4b"
 DEFAULT_OLLAMA_TIMEOUT_SECONDS = 3600.0
 DEFAULT_OPENAI_MODEL = "gpt-5-nano"
+DEFAULT_OPENAI_QUERY_EXPANSION_MODEL = "gpt-5-mini"
 DEFAULT_TOP_K = 10
 
 
@@ -85,7 +86,10 @@ def build_openai_pipeline(
     generation_agent = OpenAIGenerationAgent(client=openai_client, model=model)
     query_expansion_agent = None
     if enable_query_expansion:
-        llm_expander = OpenAIQueryExpansionAgent(client=openai_client, model=model)
+        llm_expander = OpenAIQueryExpansionAgent(
+            client=openai_client,
+            model=DEFAULT_OPENAI_QUERY_EXPANSION_MODEL,
+        )
         query_expansion_agent = CombinedQueryExpansionAgent(
             agents=[HeuristicQueryExpansionAgent(), llm_expander]
         )

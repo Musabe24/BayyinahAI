@@ -85,6 +85,25 @@ class PassThroughGenerationAgent:
         )
 
 
+class RecordingGenerationAgent:
+    def __init__(self) -> None:
+        self.received_chunk_ids: list[str] = []
+
+    def generate(self, question: str, evidences: list[RetrievedChunk]):
+        del question
+        self.received_chunk_ids = [item.evidence.chunk_id for item in evidences]
+        return StructuredResearchOutput(
+            clarification_of_question="Known",
+            taswir_al_masala="Known",
+            relevant_usul=["No citation -> no answer"],
+            extracted_evidences=[item.evidence for item in evidences],
+            positions_of_scholars=["Unknown"],
+            analytical_comparison="Known",
+            conditional_practical_implications="Known",
+            evidence_trace={"taswir_al_masala": self.received_chunk_ids},
+        )
+
+
 class FabricatingGenerationAgent:
     def __init__(self, fabricated_evidence: EvidenceChunk) -> None:
         self._fabricated_evidence = fabricated_evidence
@@ -376,3 +395,45 @@ def test_pipeline_fuses_and_deduplicates_chunks_from_multiple_queries() -> None:
     assert isinstance(response, StructuredResearchOutput)
     assert len(response.extracted_evidences) == 1
     assert response.extracted_evidences[0].chunk_id == "chunk-1"
+
+
+def test_pipeline_skips_query_expansion_when_original_query_is_confident() -> None:
+    retrieved_chunk = build_retrieved_chunk("chunk-1")
+    retrieval_agent = QueryAwareRetrievalAgent(
+        chunks_by_query={
+            "Sind Zinsen erlaubt?": [retrieved_chunk],
+            "expanded": [build_retrieved_chunk("chunk-2")],
+        }
+    )
+    expansion_agent = FixedQueryExpansionAgent(["expanded"])
+    pipeline = BayyinahPipeline(
+        retrieval_agent=retrieval_agent,
+        generation_agent=PassThroughGenerationAgent(),
+        query_expansion_agent=expansion_agent,
+        confidence_threshold=0.25,
+    )
+
+    response = pipeline.answer("Sind Zinsen erlaubt?")
+
+    assert isinstance(response, StructuredResearchOutput)
+    assert retrieval_agent.calls == ["Sind Zinsen erlaubt?"]
+
+
+def test_pipeline_limits_evidence_sent_to_generation() -> None:
+    retrieved_chunks = [build_retrieved_chunk(f"chunk-{index}") for index in range(1, 9)]
+    generation_agent = RecordingGenerationAgent()
+    pipeline = BayyinahPipeline(
+        retrieval_agent=FixedRetrievalAgent(retrieved_chunks),
+        generation_agent=generation_agent,
+        generation_evidence_limit=3,
+    )
+
+    response = pipeline.answer("test question", top_k=8)
+
+    assert isinstance(response, StructuredResearchOutput)
+    assert generation_agent.received_chunk_ids == ["chunk-1", "chunk-2", "chunk-3"]
+    assert [item.chunk_id for item in response.extracted_evidences] == [
+        "chunk-1",
+        "chunk-2",
+        "chunk-3",
+    ]
